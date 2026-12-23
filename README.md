@@ -99,10 +99,10 @@ What we saw on the Quadro RTX 6000:
 
 | Setting | Result |
 |---|---|
-| Core +200, memory 8100 MHz | No errors in about 30 s of full load on both cards. This is what we use |
-| Memory 8200 MHz | Mixed: clean in short tests on both cards, but one hung in another setup |
+| Core +200, memory 8100 MHz | No errors in 60-75 s of full load on both cards. This is what we use, but the margin is small; +150 is safer and about 2 % slower |
+| Core +200, memory 8200 MHz | One card passed 60 s; the other gave a wrong calculation, and hung at 8200 MHz in another setup |
+| Core +250, memory 8100 or 8200 MHz | **Failed on both cards**: wrong calculations, memory errors, crashed programs |
 | Memory 8400 MHz | Memory errors on both cards |
-| Core +275 | Wrong results |
 
 **9. Set the clocks at every start.** Offsets are lost when the driver is unloaded. [LACT](https://github.com/ilya-zlobintsev/LACT) can set them
 (`gpu_clock_offsets`, `mem_clock_offsets`), or use a service. Copy the script with `sudo cp contrib/quadro-overclock/set_offsets.py /usr/local/sbin/`,
