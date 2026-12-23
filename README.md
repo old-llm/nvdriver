@@ -1,3 +1,145 @@
+# Overclock Quadro RTX (Turing) cards on Linux
+
+**This fork unlocks core and memory overclocking on Turing Quadros, which NVIDIA locks to 0 MHz.** Nothing is flashed: the driver
+hands the card an edited copy of its own VBIOS at each load, and removing the setup brings the stock limits back.
+
+| Quadro RTX 6000, CUDA | Stock | Overclocked |
+|---|---|---|
+| Memory clock | 7000 MHz | **8100 MHz** |
+| Memory read speed | 646 GB/s | **748 GB/s (+16 %)** |
+| 30B language model, prompt reading | 892-1185 tokens/s | **963-1289 tokens/s (+8-9 %)** |
+| 30B language model, answering | 269-353 tokens/s | **303-400 tokens/s (+12-14 %)** |
+
+Measured on Quadro RTX 6000 cards at 260 W, in a driver build that also keeps CUDA in P0. A driver without that change runs CUDA
+at 6500 MHz stock, and the same offset gives 7600 MHz.
+
+> **Which driver does this?** NVIDIA's own open kernel modules, version **620.73.04**, with the patch in this fork.
+> The Rust driver in this repository (`nvidia_rs.ko`) **cannot do it yet**: it starts these cards with 580 firmware, which does not accept a VBIOS copy.
+>
+> **Tested only on the Quadro RTX 6000** (TU102, VBIOS 90.02.4A.00.02, two cards). Other Turing Quadros may work; the tool refuses VBIOS layouts it does not know.
+> Overclocking is at your own risk. Too high a clock can corrupt data without any message.
+
+## Full guide
+
+You need root, Python 3, `patch`, a compiler and the headers of your kernel. With Secure Boot on, the modules also have to be signed.
+Replace `0000:01:00.0` with the address of your card, from `lspci -D | grep -i nvidia`.
+
+**1. Install NVIDIA driver 620.73.04 with the open kernel modules and DKMS.** Check that `nvidia-smi` works before you go on. All parts of the driver must have this version.
+
+**2. Get this fork.**
+
+```bash
+git clone --depth 1 https://github.com/old-llm/nvdriver.git
+cd nvdriver
+```
+
+**3. Save the card's VBIOS.** Stop everything that uses the GPU (desktop, CUDA programs, monitoring tools), then:
+
+```bash
+sudo nvidia-smi -pm 0
+sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
+sudo python3 contrib/quadro-overclock/read_vbios.py 0000:01:00.0 card.rom
+```
+
+"Module is not loaded" is fine. "Module is in use" means something still uses the GPU. Keep `card.rom`, and do not share it: it is NVIDIA's.
+
+**4. Make the edited copy.** It only opens the allowed range; it does not raise any clock by itself.
+
+```bash
+python3 tools/vbios_clock_offset_range.py card.rom        # shows the current ranges
+python3 tools/vbios_clock_offset_range.py card.rom override.bin --gpc -1000 1000 --mem -1000 3000
+stat -c %s override.bin                                   # note this size
+sudo mkdir -p /lib/firmware/nvidia/vbios-oc
+sudo cp override.bin /lib/firmware/nvidia/vbios-oc/
+```
+
+**5. Patch the driver.** The folder in `/usr/src` can have another name on your system; `dkms status` shows name and version.
+
+```bash
+sudo cp -a /usr/src/nvidia-620.73.04 /root/nvidia-620.73.04.backup
+sudo patch -d /usr/src/nvidia-620.73.04 -p1 < contrib/quadro-overclock/620.73.04-vbios-override.patch
+sudo dkms build nvidia/620.73.04 --force
+sudo dkms install nvidia/620.73.04 --force
+```
+
+This needs the full source with `src/nvidia` and `kernel-open`. If your package has only prebuilt parts, `patch` cannot find the files. Then
+build [NVIDIA's source](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/620.73.04) with the patch, as the
+[field report](docs/FIELD-REPORT-quadro-rtx-6000-tu102-memory-overclock.md) describes.
+
+**6. Tell the driver to use the copy.** Create `/etc/modprobe.d/quadro-overclock.conf` with this one line. `326144` is the size from step 4.
+
+```
+options nvidia NVreg_RegistryDwordsPerDevice="pci=0000:01:00.0;RmLinuxVbiosOverride=2;RmLinuxVbiosOverrideSize=326144" NVreg_RegistryBinaryFilePerDevice="pci=0000:01:00.0;RmLinuxVbiosOverrideImage=vbios-oc/override.bin"
+```
+
+For more cards, make a copy from each card's own VBIOS and join the entries inside the quotes with `;`. If your initramfs contains the
+NVIDIA modules, rebuild it and make sure that it also has this file and the copy.
+
+**7. Load the driver and check that it worked.** Restart the computer, or load it by hand:
+
+```bash
+sudo modprobe nvidia && sudo modprobe nvidia_uvm
+sudo dmesg | grep vbios_override        # has to say "staged for GSP"
+sudo nvidia-smi -pm 1
+python3 contrib/quadro-overclock/set_offsets.py 0000:01:00.0
+```
+
+The last command has to show ranges like `-1000..1000` and `-2000..6000`. `0..0` means that the copy was not used.
+
+**8. Raise the clocks in small steps.** The first number is the core offset in MHz. The second is the memory offset, which counts double: 2200 means +1100 MHz.
+
+```bash
+sudo python3 contrib/quadro-overclock/set_offsets.py 0000:01:00.0 0 1200
+sudo python3 contrib/quadro-overclock/set_offsets.py 0000:01:00.0 100 1800
+sudo python3 contrib/quadro-overclock/set_offsets.py 0000:01:00.0 200 2200
+```
+
+After each step run a real load, check that its results are correct, and watch `nvidia-smi` for clocks and temperature.
+What we saw on the Quadro RTX 6000:
+
+| Setting | Result |
+|---|---|
+| Core +200, memory 8100 MHz | No errors in about 30 s of full load on both cards. This is what we use |
+| Memory 8200 MHz | Mixed: clean in short tests on both cards, but one hung in another setup |
+| Memory 8400 MHz | Memory errors on both cards |
+| Core +275 | Wrong results |
+
+**9. Set the clocks at every start.** Offsets are lost when the driver is unloaded. [LACT](https://github.com/ilya-zlobintsev/LACT) can set them
+(`gpu_clock_offsets`, `mem_clock_offsets`), or use a service. Copy the script with `sudo cp contrib/quadro-overclock/set_offsets.py /usr/local/sbin/`,
+then create `/etc/systemd/system/quadro-overclock.service`:
+
+```ini
+[Unit]
+Description=Quadro overclock
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nvidia-smi -i 0000:01:00.0 -pm 1
+ExecStart=/usr/bin/python3 /usr/local/sbin/set_offsets.py 0000:01:00.0 200 2200
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Turn it on with `sudo systemctl enable --now quadro-overclock`.
+
+### If something goes wrong
+
+- **The card hangs or does not start:** unload the NVIDIA modules, then reset it with `echo 1 | sudo tee /sys/bus/pci/devices/0000:01:00.0/reset`. If that fails, switch the computer off and on. Then use lower clocks.
+- **Too hot:** `sudo nvidia-smi -i 0000:01:00.0 -gtt 70` makes the card slow down earlier; `-pl 220` limits its power.
+- **Undo everything:** turn off the service, delete `/etc/modprobe.d/quadro-overclock.conf` and restart. The card is stock again, because nothing was written to it.
+
+### Not tested
+
+A restart of the computer with the permanent setup, step 5 with other distributions' packages, the service in step 9, hours of full load, and other Quadro models.
+
+All measurements and how it works inside: [field report](docs/FIELD-REPORT-quadro-rtx-6000-tu102-memory-overclock.md).
+The patch is from [nvidia-linux-vbios-vix-loader](https://github.com/Panchovix/nvidia-linux-vbios-vix-loader) by panchovix (MIT, see
+[LICENSE-patch.txt](contrib/quadro-overclock/LICENSE-patch.txt)).
+
+---
+
 # nvdriver
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
